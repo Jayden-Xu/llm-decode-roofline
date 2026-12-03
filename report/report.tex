@@ -1,0 +1,121 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{url}
+\input{generated/prompt}
+\input{generated/fit}
+
+\begin{document}
+
+\title{Predicting LLM Decode Step Time\\with a Fitted Roofline Model}
+
+\author{\IEEEauthorblockN{Peiyu Xu}
+\IEEEauthorblockA{School of Information, University of Michigan\\
+Ann Arbor, MI, USA}}
+
+\maketitle
+
+\begin{abstract}
+Each decode step of a language model reads all weights and the KV cache from memory. We test whether a Roofline formula with three fitted constants predicts the decode step time of the \ModelName\ architecture on a CPU. We measure \NRuns\ settings of batch size and context length, fit on \NTrain\ of them, and test on \NTest\ unseen ones. The median error is \TestErr\% on unseen settings (\TrainErr\% on training settings), and \OverTest\ of \NTest\ unseen settings exceed 15\%. The fitted fixed overhead is \TZero\ ms per step. The goal of under 15\% median error was \Verdict.
+\end{abstract}
+
+\section{Introduction}
+
+A language model makes text one token per step. Each step reads all model weights and the KV cache from memory, so decode is limited by memory speed more than by math \cite{pope2023,yuan2024}. The Roofline model bounds speed by the smaller of two limits: peak compute, or memory bandwidth times operations per byte \cite{williams2009}. Pope et al.\ build an analytical model for Transformer inference \cite{pope2023}, and Yuan et al.\ use Roofline analysis to study LLM inference methods \cite{yuan2024}.
+
+Serving systems act on this limit. Orca schedules work at each iteration \cite{yu2022}, vLLM stores the KV cache in pages \cite{kwon2023}, and Sarathi-Serve splits prefill into chunks \cite{agrawal2024}. These works study large models on data-center GPUs.
+
+We ask a smaller question: can a simple Roofline formula predict the decode step time of a small model for batch sizes and context lengths it has not seen? Our goal is a median error under 15\% on held-out batch sizes.
+
+\section{Method}
+
+\subsection{Problem formulation}
+
+The input is a batch size $B$ and a context length $L$ (tokens already in the KV cache). The output is the time $t_{\text{step}}$ of one decode step that adds one token to each of the $B$ sequences.
+
+\subsection{Model and data}
+
+The model is the Qwen2.5-0.5B architecture \cite{qwen25}, built with Hugging Face Transformers \cite{wolf2020} from its published configuration \cite{qwenCard}: 24 layers, 14 query heads, 2 key-value heads, hidden size 896. Weights are random and are kept in \Dtype. Step time depends on tensor shapes, not on weight values, and the weights could not be downloaded in our environment. The KV cache is filled with random values, so no prefill is run. The weights take $W=\WeightGB$ GB, and each cached token takes $c_{kv}=\KVKiB$ KiB.
+
+We also describe the Alpaca dataset \cite{alpaca}, which has \PromptN\ instructions, \PromptWithInput\ of them with an extra input field, and \PromptDup\ duplicate (instruction, input) pairs. Alpaca is used only to describe real prompt lengths. It is not fed to the model.
+
+\subsection{Roofline model}
+
+One decode step is modeled as
+\begin{equation}
+  t_{\text{step}}(B,L) = t_0 + \max\!\left(\frac{W + B\,L\,c_{kv}}{BW},\ \frac{2\,P\,B}{F}\right),
+\end{equation}
+where $P$ is the parameter count, $t_0$ is a fixed overhead per step, $BW$ is the effective memory bandwidth, and $F$ is the effective compute rate. The three constants $t_0$, $BW$ and $F$ are fitted by least squares on relative error, in log space, with four starting points.
+
+\subsection{Measurement and evaluation}
+
+The grid has batch sizes $B\in\{1,2,4,8,16\}$ and context lengths $L\in\{16,256,1024,4096\}$. For each setting we run 3 warm-up steps and 16 timed steps, and keep the median. Time is taken with a wall clock around each step. We fit on $B\in\{1,4,16\}$ and test on $B\in\{2,8\}$. The metric is the absolute relative error $|\hat t - t|/t$.
+
+\section{Results}
+
+\subsection{Setup}
+
+All runs use \Device. We measured \NRuns\ settings: \NTrain\ for training and \NTest\ for testing.
+
+\subsection{Prompt lengths}
+
+Alpaca prompts (instruction plus input) are short (Fig.~\ref{fig:prompt}): mean \PromptMean\ words, median \PromptMedian, 99th percentile \PromptPNinetyNine, maximum \PromptMax. Long contexts such as $L=4096$ stand for long chats or documents and are synthetic here.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{../figs/prompt.png}
+  \caption{Alpaca prompt length in words. The dashed line is the 99th percentile.}
+  \label{fig:prompt}
+\end{figure}
+
+\subsection{Fit and held-out error}
+
+The fit gives $t_0=\TZero$ ms, $BW=\BWFit$ GB/s and $F=\FFit$ GFLOPS. The median error is \TrainErr\% on the \NTrain\ training settings and \TestErr\% on the \NTest\ held-out settings (Fig.~\ref{fig:fit}). \OverTest\ of \NTest\ held-out settings exceed 15\%.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.85\textwidth]{../figs/fit.png}
+  \caption{Left: measured and predicted step time, with the 15\% error band (dashed). Right: step time against batch size for three context lengths; dots are measurements, lines are the fitted model.}
+  \label{fig:fit}
+\end{figure*}
+
+\subsection{Error analysis}
+
+The largest held-out error is \TestMax\% at $B=\TestMaxB$, $L=\TestMaxL$. Table~\ref{tab:rates} shows two effects that the model does not capture.
+
+\begin{table}[t]
+\centering
+\caption{Measured rates. Step time is at $L=\LowL$. Effective rate is $2PB/t$. KV rate is the KV bytes added from $L=\LowL$ to $L=\HighL$ divided by the added time.}
+\label{tab:rates}
+\begin{tabular}{rrrr}
+\hline
+$B$ & Step (ms) & GFLOPS & KV (GB/s) \\
+\hline
+\input{generated/rates.tex}
+\end{tabular}
+\end{table}
+
+First, the effective compute rate is not constant. It grows from \FlopsMin\ GFLOPS at $B=1$ to \FlopsMax\ GFLOPS at $B=\FlopsMaxB$, while the model has one $F$. Second, the KV cache costs more than the model says. A single step at $B=1$ reads the weights at about \WeightRate\ GB/s, but the extra time for a longer context implies only about \KVRate\ GB/s for KV bytes, several times slower than weight streaming. With one bandwidth for both terms, the fit sets $t_0$ to \TZero\ ms and BW to \BWFit\ GB/s. These two values are not physical: $t_0$ is about the whole $B=1$ step, and the bandwidth is far above what the machine can supply. They only make the curve fit the data.
+
+We did not test the causes. Likely ones are the default cache growing by copying at every step, and CPU matrix multiplication becoming more efficient as $B$ rises. A model with separate rates for weights and KV bytes, and a compute rate that depends on $B$, is the next step.
+
+\section{Conclusion}
+
+A Roofline formula with three fitted constants predicts the decode step time of the \ModelName\ architecture on \Device\ with a median error of \TestErr\% on unseen batch sizes, against the goal of 15\%. The goal was \Verdict.
+
+The study has limits. It covers one architecture on one CPU, with random weights and random cache contents. Batch sizes stop at 16. Prefill is not modeled. The model counts the KV cache as read once per step, while the default cache in Transformers grows by copying, which adds traffic the model does not count. Results from a GPU, larger batches or real weights may differ.
+
+\begin{thebibliography}{10}
+\bibitem{williams2009} S. Williams, A. Waterman, and D. Patterson, ``Roofline: An insightful visual performance model for multicore architectures,'' \emph{Commun. ACM}, vol. 52, no. 4, Apr. 2009, doi: 10.1145/1498765.1498785.
+\bibitem{pope2023} R. Pope \emph{et al.}, ``Efficiently scaling Transformer inference,'' in \emph{Proc. Mach. Learn. Syst. (MLSys)}, vol. 5, 2023. [Online]. Available: \url{https://arxiv.org/abs/2211.05102}
+\bibitem{yuan2024} Z. Yuan \emph{et al.}, ``LLM inference unveiled: Survey and roofline model insights,'' arXiv:2402.16363, 2024.
+\bibitem{yu2022} G.-I. Yu, J. S. Jeong, G.-W. Kim, S. Kim, and B.-G. Chun, ``Orca: A distributed serving system for Transformer-based generative models,'' in \emph{Proc. 16th USENIX Symp. Operating Syst. Design Implement. (OSDI)}, 2022, pp. 521--538.
+\bibitem{kwon2023} W. Kwon \emph{et al.}, ``Efficient memory management for large language model serving with PagedAttention,'' in \emph{Proc. 29th ACM Symp. Operating Syst. Principles (SOSP)}, 2023, doi: 10.1145/3600006.3613165.
+\bibitem{agrawal2024} A. Agrawal \emph{et al.}, ``Taming throughput-latency tradeoff in LLM inference with Sarathi-Serve,'' in \emph{Proc. 18th USENIX Symp. Operating Syst. Design Implement. (OSDI)}, 2024, pp. 117--134.
+\bibitem{qwen25} Qwen Team, ``Qwen2.5 technical report,'' arXiv:2412.15115, 2024.
+\bibitem{wolf2020} T. Wolf \emph{et al.}, ``Transformers: State-of-the-art natural language processing,'' in \emph{Proc. 2020 Conf. Empirical Methods Natural Lang. Process.: Syst. Demonstrations}, 2020, pp. 38--45, doi: 10.18653/v1/2020.emnlp-demos.6.
+\bibitem{alpaca} R. Taori \emph{et al.}, ``Stanford Alpaca: An instruction-following LLaMA model,'' GitHub repository, 2023. [Online]. Available: \url{https://github.com/tatsu-lab/stanford_alpaca}
+\bibitem{qwenCard} Qwen, ``Qwen2.5-0.5B,'' Hugging Face model card. [Online]. Available: \url{https://huggingface.co/Qwen/Qwen2.5-0.5B}
+\end{thebibliography}
+
+\end{document}
